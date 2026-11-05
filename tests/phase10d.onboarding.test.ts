@@ -1872,43 +1872,65 @@ async function runPhase10dSuite() {
       // Stage 2C Regression Tests: School-State Validation & Shared Calendar Contract
       // =======================================================================
 
-      // 1. Inactive-school allocation creation is rejected with SCHOOL_INACTIVE and zero rows inserted
+      // 1. Inactive-school allocation creation is rejected with SCHOOL_INACTIVE and zero rows inserted/modified
       await query('UPDATE schools SET is_active = FALSE WHERE id = $1;', [school2Id]);
-      const allocCountBeforeInactive = await query<{ count: string }>(
-        'SELECT COUNT(*)::text as count FROM class_subject_allocations WHERE school_id = $1;',
-        [school2Id]
-      );
-      const inactiveSchoolAllocRes = await fetch(`${baseUrl}/api/v1/academic/allocations`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${superAdminToken}`,
-        },
-        body: JSON.stringify({
-          school_id: school2Id,
-          class_id: class1Id,
-          subject_id: subjectEngId,
-          teacher_id: teacher1Staff.id,
-          academic_session_id: sessionId,
-          academic_term_id: termId,
-          periods_per_week: 4,
-        }),
-      });
-      const inactiveSchoolAllocJson = await inactiveSchoolAllocRes.json();
-      const allocCountAfterInactive = await query<{ count: string }>(
-        'SELECT COUNT(*)::text as count FROM class_subject_allocations WHERE school_id = $1;',
-        [school2Id]
-      );
+      try {
+        const school2StatusCheck = await query<{ is_active: boolean }>(
+          'SELECT is_active FROM schools WHERE id = $1;',
+          [school2Id]
+        );
+        const totalAllocBefore = await query<{ count: string; records: any }>(
+          `SELECT COUNT(*)::text as count, 
+                  json_agg(json_build_object('id', id, 'periods', periods_per_week, 'updated_at', updated_at::text) ORDER BY id) as records 
+           FROM class_subject_allocations;`
+        );
+        const school2AllocBefore = await query<{ count: string }>(
+          'SELECT COUNT(*)::text as count FROM class_subject_allocations WHERE school_id = $1;',
+          [school2Id]
+        );
 
-      record(
-        'Regression 2C',
-        '8. Inactive-school allocation creation is rejected without a database write',
-        inactiveSchoolAllocRes.status === 400 &&
-          inactiveSchoolAllocJson.error === 'SCHOOL_INACTIVE' &&
-          allocCountBeforeInactive.rows[0].count === allocCountAfterInactive.rows[0].count
-      );
-      // Restore school2 is_active = TRUE
-      await query('UPDATE schools SET is_active = TRUE WHERE id = $1;', [school2Id]);
+        const inactiveSchoolAllocRes = await fetch(`${baseUrl}/api/v1/academic/allocations`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${superAdminToken}`,
+          },
+          body: JSON.stringify({
+            school_id: school2Id,
+            class_id: class1Id,
+            subject_id: subjectEngId,
+            teacher_id: teacher1Staff.id,
+            academic_session_id: sessionId,
+            academic_term_id: termId,
+            periods_per_week: 4,
+          }),
+        });
+        const inactiveSchoolAllocJson = await inactiveSchoolAllocRes.json();
+
+        const totalAllocAfter = await query<{ count: string; records: any }>(
+          `SELECT COUNT(*)::text as count, 
+                  json_agg(json_build_object('id', id, 'periods', periods_per_week, 'updated_at', updated_at::text) ORDER BY id) as records 
+           FROM class_subject_allocations;`
+        );
+        const school2AllocAfter = await query<{ count: string }>(
+          'SELECT COUNT(*)::text as count FROM class_subject_allocations WHERE school_id = $1;',
+          [school2Id]
+        );
+
+        record(
+          'Regression 2D',
+          '8. Inactive-school allocation creation is rejected without a database write (zero rows inserted, existing unmodified)',
+          school2StatusCheck.rows[0]?.is_active === false &&
+            inactiveSchoolAllocRes.status === 400 &&
+            inactiveSchoolAllocJson.error === 'SCHOOL_INACTIVE' &&
+            school2AllocBefore.rows[0].count === school2AllocAfter.rows[0].count &&
+            totalAllocBefore.rows[0].count === totalAllocAfter.rows[0].count &&
+            JSON.stringify(totalAllocBefore.rows[0].records) === JSON.stringify(totalAllocAfter.rows[0].records)
+        );
+      } finally {
+        // Restore school2 is_active = TRUE even if assertions fail
+        await query('UPDATE schools SET is_active = TRUE WHERE id = $1;', [school2Id]);
+      }
 
       // 2. More than one current term causes readiness to fail closed
       await query('UPDATE academic_terms SET is_current = TRUE WHERE id = $1;', [term2Id]);
@@ -1917,7 +1939,7 @@ async function runPhase10dSuite() {
       const termConflictStep5 = termConflictReport.steps.find((s) => s.id === 'staff_assignments');
 
       record(
-        'Regression 2C',
+        'Regression 2D',
         '4. More than one current term causes readiness to fail closed',
         termConflictStep3?.isComplete === false &&
           termConflictStep5?.isComplete === false &&
@@ -1934,7 +1956,7 @@ async function runPhase10dSuite() {
       const restoredStep5 = restoredReport.steps.find((s) => s.id === 'staff_assignments');
 
       record(
-        'Regression 2C',
+        'Regression 2D',
         '5. Removing the conflict restores valid readiness when the remaining configuration is correct',
         restoredStep3?.isComplete === true &&
           restoredStep5?.isComplete === true &&
@@ -1976,26 +1998,152 @@ async function runPhase10dSuite() {
       });
 
       record(
-        'Regression 2C',
+        'Regression 2D',
         '6. A school cannot use a nonexistent session or term',
         nonExistentSessionRes.status === 400 && nonExistentTermRes.status === 400
       );
 
-      // 5. School allocation records remain tenant-isolated even though academic calendar records are shared
-      const school1AllocsRes = await query<{ school_id: string }>(
-        'SELECT school_id FROM class_subject_allocations WHERE school_id = $1;',
+      // 5. API-Level Tenant Isolation: School allocation records remain strictly isolated via authenticated API routes
+      // Setup valid class and allocation in School B (School 2)
+      const tenantSchool2ClassRes = await query<{ id: string }>(
+        `INSERT INTO classes (school_id, level, arm, name, category, form_master_id)
+         VALUES ($1, 'JSS 1', 'secondary', 'Gboko Class B Tenant Check', 'General', $2)
+         RETURNING id;`,
+        [school2Id, school2TeacherStaffId]
+      );
+      const tenantSchool2ClassId = tenantSchool2ClassRes.rows[0].id;
+
+      const school2AllocRes = await query<{ id: string }>(
+        `INSERT INTO class_subject_allocations (
+           school_id, class_id, subject_id, teacher_id, academic_session_id, academic_term_id, periods_per_week
+         ) VALUES ($1, $2, $3, $4, $5, $6, 4)
+         RETURNING id;`,
+        [school2Id, tenantSchool2ClassId, subjectEngId, school2TeacherStaffId, sessionId, termId]
+      );
+      const school2AllocId = school2AllocRes.rows[0].id;
+
+      // Existing valid allocation in School A
+      const school1AllocRow = (await query<{ id: string; periods_per_week: number }>(
+        'SELECT id, periods_per_week FROM class_subject_allocations WHERE school_id = $1 LIMIT 1;',
         [school1Id]
+      )).rows[0];
+      const school1AllocId = school1AllocRow.id;
+      const school1AllocOrigPeriods = school1AllocRow.periods_per_week;
+
+      // Using non-platform authenticated user from School A (principal1Token):
+
+      // (1) Attempt to retrieve School B allocations through GET /api/v1/academic/allocations
+      const crossGetRes = await fetch(`${baseUrl}/api/v1/academic/allocations?school_id=${school2Id}`, {
+        headers: { Authorization: `Bearer ${principal1Token}` },
+      });
+      const crossGetJson = await crossGetRes.json();
+      const crossGetSecure = crossGetRes.status === 403 &&
+        crossGetJson.error === 'TENANT_ISOLATION_VIOLATION';
+
+      // (2) Attempt to create an allocation for School B
+      const crossPostRes = await fetch(`${baseUrl}/api/v1/academic/allocations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${principal1Token}`,
+        },
+        body: JSON.stringify({
+          school_id: school2Id,
+          class_id: tenantSchool2ClassId,
+          subject_id: subjectEngId,
+          teacher_id: school2TeacherStaffId,
+          academic_session_id: sessionId,
+          academic_term_id: termId,
+          periods_per_week: 4,
+        }),
+      });
+      const crossPostJson = await crossPostRes.json();
+      const crossPostSecure = crossPostRes.status === 403 &&
+        (crossPostJson.error === 'TENANT_ISOLATION_VIOLATION' || crossPostJson.error === 'CROSS_SCHOOL_FORBIDDEN');
+
+      // (3) Attempt to update School B allocation
+      const crossPatchRes = await fetch(`${baseUrl}/api/v1/academic/allocations/${school2AllocId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${principal1Token}`,
+        },
+        body: JSON.stringify({
+          periods_per_week: 12,
+        }),
+      });
+      const crossPatchJson = await crossPatchRes.json();
+      const school2AllocAfterPatch = await query<{ periods_per_week: number }>(
+        'SELECT periods_per_week FROM class_subject_allocations WHERE id = $1;',
+        [school2AllocId]
       );
-      const crossAllocQuery = await query<{ count: string }>(
-        'SELECT COUNT(*)::text as count FROM class_subject_allocations WHERE school_id = $1 AND school_id != $2;',
-        [school1Id, school2Id]
+      const crossPatchSecure = crossPatchRes.status === 400 &&
+        crossPatchJson.message.includes('CROSS_SCHOOL_VIOLATION') &&
+        school2AllocAfterPatch.rows[0]?.periods_per_week === 4;
+
+      // (4) Attempt to delete School B allocation
+      const crossDeleteRes = await fetch(`${baseUrl}/api/v1/academic/allocations/${school2AllocId}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${principal1Token}`,
+        },
+      });
+      const crossDeleteJson = await crossDeleteRes.json();
+      const school2AllocAfterDelete = await query<{ count: string }>(
+        'SELECT COUNT(*)::text as count FROM class_subject_allocations WHERE id = $1;',
+        [school2AllocId]
       );
+      const crossDeleteSecure = crossDeleteRes.status === 404 &&
+        crossDeleteJson.error === 'NOT_FOUND' &&
+        school2AllocAfterDelete.rows[0]?.count === '1';
+
+      // (5) Verify the same user CAN perform permitted operations within their own School A
+      const ownGetRes = await fetch(`${baseUrl}/api/v1/academic/allocations`, {
+        headers: { Authorization: `Bearer ${principal1Token}` },
+      });
+      const ownGetJson = await ownGetRes.json();
+
+      const ownPatchRes = await fetch(`${baseUrl}/api/v1/academic/allocations/${school1AllocId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${principal1Token}`,
+        },
+        body: JSON.stringify({
+          periods_per_week: 7,
+        }),
+      });
+      const ownPatchJson = await ownPatchRes.json();
+      const ownAllocAfterPatch = await query<{ periods_per_week: number }>(
+        'SELECT periods_per_week FROM class_subject_allocations WHERE id = $1;',
+        [school1AllocId]
+      );
+      // Restore original periods
+      await fetch(`${baseUrl}/api/v1/academic/allocations/${school1AllocId}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${principal1Token}`,
+        },
+        body: JSON.stringify({
+          periods_per_week: school1AllocOrigPeriods,
+        }),
+      });
+
+      const ownOpsPermitted = ownGetRes.status === 200 &&
+        ownGetJson.data.some((a: any) => a.id === school1AllocId) &&
+        ownPatchRes.status === 200 &&
+        ownPatchJson.success === true &&
+        ownAllocAfterPatch.rows[0]?.periods_per_week === 7;
+
+      // Cleanup School B test class and allocation
+      await query('DELETE FROM class_subject_allocations WHERE id = $1;', [school2AllocId]);
+      await query('DELETE FROM classes WHERE id = $1;', [tenantSchool2ClassId]);
 
       record(
-        'Regression 2C',
-        '7. School allocation records remain tenant-isolated even though academic calendar records are shared',
-        school1AllocsRes.rows.every((r) => r.school_id === school1Id) &&
-          crossAllocQuery.rows[0].count === String(school1AllocsRes.rows.length)
+        'Regression 2D',
+        '7. School allocation records remain tenant-isolated via authenticated API (cross-school GET/POST/PATCH/DELETE rejected, own permitted)',
+        crossGetSecure && crossPostSecure && crossPatchSecure && crossDeleteSecure && ownOpsPermitted
       );
 
       // -----------------------------------------------------------------------
