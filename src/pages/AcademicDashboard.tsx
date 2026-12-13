@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   Student, 
   Subject, 
@@ -195,7 +195,7 @@ export const AcademicDashboard: React.FC<AcademicDashboardProps> = ({
   };
 
   const { currentUser, isAuthenticated, hasRole, hasPermission } = useAuth();
-  const { classes, fetchClassDomainAssessments, saveStudentDomainAssessment } = useData();
+  const { classes, resourceStatus, fetchClassDomainAssessments, saveStudentDomainAssessment } = useData();
   const { leadershipRoster } = useSchoolSimulation();
 
   const getActiveSchoolLeaderForArm = useCallback((arm?: string) => {
@@ -240,15 +240,52 @@ export const AcademicDashboard: React.FC<AcademicDashboardProps> = ({
   const [savedStudentSuccess, setSavedStudentSuccess] = useState<Record<string, string>>({});
   const [isSavingAllDomains, setIsSavingAllDomains] = useState<boolean>(false);
 
+  const findMatchingDbClass = useCallback((targetClass: string) => {
+    const normalized = targetClass.trim().toLowerCase();
+    return (
+      classes.find(c => c.id === targetClass) ||
+      classes.find(c => c.level === targetClass || c.name === targetClass) ||
+      classes.find(c => c.level?.toLowerCase() === normalized || c.name?.toLowerCase() === normalized) ||
+      classes.find(c => c.name?.toLowerCase().startsWith(normalized))
+    );
+  }, [classes]);
+
+  const hasAutoAlignedClassRef = useRef(false);
+  useEffect(() => {
+    if (hasAutoAlignedClassRef.current) return;
+    if (resourceStatus.classes === 'IDLE' || resourceStatus.classes === 'LOADING') return;
+    if (classes.length === 0) return;
+    hasAutoAlignedClassRef.current = true;
+    if (!propSelectedClass && !initialClass && !findMatchingDbClass(selectedClass)) {
+      const firstClass = classes[0];
+      setSelectedClass(firstClass.level as ClassLevel);
+      setSelectedArm(firstClass.arm || getSchoolArm(firstClass.level as ClassLevel));
+    }
+  }, [classes, resourceStatus.classes, propSelectedClass, initialClass, selectedClass, findMatchingDbClass]);
+
   // Fetch authoritative class domain assessments from PostgreSQL
   const loadDomainAssessments = useCallback(async () => {
-    const classObj = classes.find(c => c.level === selectedClass || c.name === selectedClass);
-    const targetClassIdentifier = classObj?.id || selectedClass;
+    if (resourceStatus.classes === 'IDLE' || resourceStatus.classes === 'LOADING') {
+      return;
+    }
+
+    const classObj = findMatchingDbClass(selectedClass);
+    if (!classObj) {
+      setClassDomainProgress(null);
+      setLocalDomains({});
+      setIsDomainsLoading(false);
+      setDomainFetchError(
+        classes.length > 0
+          ? `Class "${selectedClass}" is not configured in this school's database. Please select an active school class.`
+          : null
+      );
+      return;
+    }
 
     setIsDomainsLoading(true);
     setDomainFetchError(null);
     try {
-      const res = await fetchClassDomainAssessments(targetClassIdentifier, selectedTerm);
+      const res = await fetchClassDomainAssessments(classObj.id, selectedTerm, classObj.school_id);
       if (res.success && res.data) {
         setClassDomainProgress(res.data);
         const mapped: Record<string, LocalStudentDomainState> = {};
@@ -279,7 +316,7 @@ export const AcademicDashboard: React.FC<AcademicDashboardProps> = ({
     } finally {
       setIsDomainsLoading(false);
     }
-  }, [classes, selectedClass, selectedTerm, fetchClassDomainAssessments]);
+  }, [classes.length, resourceStatus.classes, selectedClass, selectedTerm, findMatchingDbClass, fetchClassDomainAssessments]);
 
   useEffect(() => {
     if (activeTab === 'domains') {
@@ -360,13 +397,14 @@ export const AcademicDashboard: React.FC<AcademicDashboardProps> = ({
 
   const handleSaveStudentDomain = async (student: Student) => {
     const state = localDomains[student.id];
-    const classObj = classes.find(c => c.level === selectedClass || c.name === selectedClass);
+    const classObj = findMatchingDbClass(selectedClass);
     const targetClassId = classObj?.id || student.currentClass || selectedClass;
 
     setSavingStudentIds(prev => ({ ...prev, [student.id]: true }));
     try {
       const res = await saveStudentDomainAssessment({
         studentId: student.id,
+        schoolId: classObj?.school_id,
         classId: targetClassId,
         termId: selectedTerm,
         affective: state?.affective || null,
@@ -415,7 +453,7 @@ export const AcademicDashboard: React.FC<AcademicDashboardProps> = ({
   const handleSaveAllDomains = async () => {
     setIsSavingAllDomains(true);
     setDomainSaveMessage('');
-    const classObj = classes.find(c => c.level === selectedClass || c.name === selectedClass);
+    const classObj = findMatchingDbClass(selectedClass);
     const targetClassId = classObj?.id || selectedClass;
 
     let savedCount = 0;
@@ -432,6 +470,7 @@ export const AcademicDashboard: React.FC<AcademicDashboardProps> = ({
         try {
           const res = await saveStudentDomainAssessment({
             studentId: student.id,
+            schoolId: classObj?.school_id,
             classId: targetClassId,
             termId: selectedTerm,
             affective: state.affective || null,
@@ -509,10 +548,27 @@ export const AcademicDashboard: React.FC<AcademicDashboardProps> = ({
     { level: 'SSS 3 Commercial', arm: 'secondary', label: 'SSS 3 Commercial (WAEC / NECO / IGCSE / SAT / JAMB)' }
   ];
 
+  // Merge any DB-configured class levels not present in the static list (deduplicated by level)
+  const mergedClassLevels: { level: ClassLevel; arm: SchoolArm; label: string }[] = (() => {
+    const result = [...allClassLevels];
+    const seen = new Set<string>(result.map(a => a.level));
+    for (const dbCls of classes) {
+      if (dbCls.level && !seen.has(dbCls.level)) {
+        seen.add(dbCls.level);
+        result.push({
+          level: dbCls.level as ClassLevel,
+          arm: dbCls.arm || getSchoolArm(dbCls.level as ClassLevel),
+          label: dbCls.name || dbCls.level,
+        });
+      }
+    }
+    return result;
+  })();
+
   // Filter available classes when arm filter is toggled
   const filteredClasses = selectedArm === 'All'
-    ? allClassLevels
-    : allClassLevels.filter((c) => c.arm === selectedArm);
+    ? mergedClassLevels
+    : mergedClassLevels.filter((c) => c.arm === selectedArm);
 
   // Filter students by selected class
   const classStudents = students.filter((s) => s.currentClass === selectedClass);

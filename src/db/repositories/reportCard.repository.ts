@@ -571,21 +571,33 @@ export class ReportCardRepository {
       : { rows: [] };
 
     if (!clsRes.rows[0]) {
-      // Try resolving by name or level in the school
+      if (!schoolId) {
+        throw new Error('MISSING_SCHOOL_ID: School context is required to resolve class.');
+      }
+      // Try exact case-insensitive match by name or level in the school
       clsRes = await query<{ id: string; school_id: string; name: string; level: string; arm: string }>(
         'SELECT id, school_id, name, level, arm FROM classes WHERE (name ILIKE $1 OR level ILIKE $1) AND school_id = $2 LIMIT 1;',
-        [classId, schoolId],
+        [classId.trim(), schoolId],
         client
       );
+      // Fallback: match class name prefix (e.g. 'SSS 2 Science' -> 'SSS 2 Science (Govt College Makurdi)')
+      if (!clsRes.rows[0]) {
+        clsRes = await query<{ id: string; school_id: string; name: string; level: string; arm: string }>(
+          'SELECT id, school_id, name, level, arm FROM classes WHERE name ILIKE $1 AND school_id = $2 ORDER BY LENGTH(name) ASC LIMIT 1;',
+          [`${classId.trim()}%`, schoolId],
+          client
+        );
+      }
     }
 
     if (!clsRes.rows[0]) {
       throw new Error('CLASS_NOT_FOUND: Class record not found.');
     }
     const cls = clsRes.rows[0];
-    if (cls.school_id !== schoolId) {
+    if (schoolId && cls.school_id !== schoolId) {
       throw new Error('TENANT_ISOLATION_VIOLATION: Class belongs to another school tenant.');
     }
+    const effectiveSchoolId = cls.school_id;
     targetClassId = cls.id;
 
     // 2. Resolve term
@@ -647,7 +659,7 @@ export class ReportCardRepository {
       LEFT JOIN report_cards rc ON rc.student_id = s.id AND rc.term_id = $2
       WHERE s.current_class_id = $1 AND s.school_id = $3
       ORDER BY COALESCE(s.surname, s.full_name) ASC, s.first_name ASC;`,
-      [targetClassId, resolvedTermId, schoolId],
+      [targetClassId, resolvedTermId, effectiveSchoolId],
       client
     );
 
@@ -796,9 +808,24 @@ export class ReportCardRepository {
           form_master_id: string | null;
         }>(
           'SELECT id, school_id, name, level, arm, form_master_id FROM classes WHERE (name ILIKE $1 OR level ILIKE $1) AND school_id = $2 LIMIT 1;',
-          [targetClassId, schoolId],
+          [targetClassId.trim(), schoolId],
           client
         );
+
+        if (!clsRes.rows[0]) {
+          clsRes = await query<{
+            id: string;
+            school_id: string;
+            name: string;
+            level: string;
+            arm: string;
+            form_master_id: string | null;
+          }>(
+            'SELECT id, school_id, name, level, arm, form_master_id FROM classes WHERE name ILIKE $1 AND school_id = $2 ORDER BY LENGTH(name) ASC LIMIT 1;',
+            [`${targetClassId.trim()}%`, schoolId],
+            client
+          );
+        }
       }
 
       if (!clsRes.rows[0] && student.current_class_id) {

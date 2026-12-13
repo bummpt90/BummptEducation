@@ -122,10 +122,11 @@ interface DataContextType {
   incrementLessonNoteDownload: (id: string) => Promise<number>;
   submitLessonInquiry: (noteId: string, payload: { parentName: string; studentName?: string; question: string; guardianPhone?: string }) => Promise<{ success: boolean; data?: any; error?: string }>;
   replyLessonInquiry: (inquiryId: string, reply: string) => Promise<{ success: boolean; data?: any; error?: string }>;
-  fetchClassDomainAssessments: (classId: string, termId?: string) => Promise<{ success: boolean; data?: ClassDomainProgress; error?: string }>;
-  fetchStudentDomainAssessment: (studentId: string, termId?: string) => Promise<{ success: boolean; data?: StudentDomainAssessment; error?: string }>;
+  fetchClassDomainAssessments: (classId: string, termId?: string, schoolId?: string) => Promise<{ success: boolean; data?: ClassDomainProgress; error?: string }>;
+  fetchStudentDomainAssessment: (studentId: string, termId?: string, schoolId?: string) => Promise<{ success: boolean; data?: StudentDomainAssessment; error?: string }>;
   saveStudentDomainAssessment: (payload: {
     studentId: string;
+    schoolId?: string;
     classId?: string;
     termId?: string;
     affective?: Partial<AffectiveDomain> | null;
@@ -889,11 +890,14 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const fetchClassDomainAssessments = async (
     classId: string,
-    termId?: string
+    termId?: string,
+    schoolId?: string
   ): Promise<{ success: boolean; data?: ClassDomainProgress; error?: string }> => {
     try {
       const url = new URL(`/api/v1/results/domains/class/${encodeURIComponent(classId)}`, window.location.origin);
       if (termId) url.searchParams.set('term_id', termId);
+      const effectiveSchoolId = schoolId || currentUser?.schoolId || schools[0]?.id || '';
+      if (effectiveSchoolId) url.searchParams.set('school_id', effectiveSchoolId);
 
       const res = await fetch(url.toString(), {
         headers: getAuthHeaders(),
@@ -911,11 +915,14 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
 
   const fetchStudentDomainAssessment = async (
     studentId: string,
-    termId?: string
+    termId?: string,
+    schoolId?: string
   ): Promise<{ success: boolean; data?: StudentDomainAssessment; error?: string }> => {
     try {
       const url = new URL(`/api/v1/results/domains/student/${encodeURIComponent(studentId)}`, window.location.origin);
       if (termId) url.searchParams.set('term_id', termId);
+      const effectiveSchoolId = schoolId || currentUser?.schoolId || schools[0]?.id || '';
+      if (effectiveSchoolId) url.searchParams.set('school_id', effectiveSchoolId);
 
       const res = await fetch(url.toString(), {
         headers: getAuthHeaders(),
@@ -934,6 +941,7 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   const saveStudentDomainAssessment = async (
     payload: {
       studentId: string;
+      schoolId?: string;
       classId?: string;
       termId?: string;
       affective?: Partial<AffectiveDomain> | null;
@@ -951,11 +959,15 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     }
   ): Promise<{ success: boolean; data?: StudentDomainAssessment; error?: string }> => {
     try {
+      const effectiveSchoolId = payload.schoolId || currentUser?.schoolId || schools[0]?.id || undefined;
       const res = await fetch('/api/v1/results/domains/save', {
         method: 'POST',
         headers: getAuthHeaders(),
         credentials: 'include',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          ...(effectiveSchoolId ? { schoolId: effectiveSchoolId } : {}),
+        }),
       });
       const json = await res.json();
       if (res.ok && json.success) {

@@ -14,6 +14,7 @@ import { query } from '../../db/client';
 import type { AuthenticatedRequest } from '../../auth/types';
 
 export const resultsRouter = Router();
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * GET /api/v1/results/student/:id
@@ -418,10 +419,41 @@ resultsRouter.get(
   async (req: AuthenticatedRequest, res) => {
     try {
       const classId = req.params.classId;
-      let targetSchoolId = (req.query.school_id as string) || (req.query.schoolId as string);
+      let targetSchoolId = ((req.query.school_id as string) || (req.query.schoolId as string) || '').trim();
 
       if (!req.user?.isSuperAdmin && !req.user?.isStateOfficer) {
         targetSchoolId = req.user?.schoolId || '';
+        if (!targetSchoolId) {
+          res.status(403).json({
+            success: false,
+            error: 'TENANT_CONTEXT_REQUIRED',
+            message: 'User is not associated with an authorized school.',
+          });
+          return;
+        }
+      } else if (!targetSchoolId) {
+        if (UUID_REGEX.test(classId)) {
+          const classCheck = await query<{ school_id: string }>(
+            'SELECT school_id FROM classes WHERE id = $1 LIMIT 1;',
+            [classId]
+          );
+          if (!classCheck.rows[0]) {
+            res.status(404).json({
+              success: false,
+              error: 'CLASS_NOT_FOUND',
+              message: 'Class record not found.',
+            });
+            return;
+          }
+          targetSchoolId = classCheck.rows[0].school_id;
+        } else {
+          res.status(400).json({
+            success: false,
+            error: 'MISSING_SCHOOL_ID',
+            message: 'school_id query parameter is required when querying class domain assessments by class name as a global authority.',
+          });
+          return;
+        }
       }
 
       let termId = (req.query.term_id as string) || (req.query.termId as string);
@@ -452,12 +484,15 @@ resultsRouter.get(
         data: progress,
       });
     } catch (error: any) {
-      console.error('[ResultsAPI] Failed to retrieve class domain assessments:', error);
       const isNotFound = error.message?.includes('NOT_FOUND');
+      const isMissingSchool = error.message?.includes('MISSING_SCHOOL_ID');
       const isViolation = error.message?.includes('VIOLATION') || error.message?.includes('UNAUTHORIZED');
-      res.status(isNotFound ? 404 : (isViolation ? 403 : 500)).json({
+      if (!isNotFound && !isMissingSchool) {
+        console.error('[ResultsAPI] Failed to retrieve class domain assessments:', error);
+      }
+      res.status(isMissingSchool ? 400 : (isNotFound ? 404 : (isViolation ? 403 : 500))).json({
         success: false,
-        error: isNotFound ? 'NOT_FOUND' : (isViolation ? 'ACCESS_DENIED' : 'INTERNAL_ERROR'),
+        error: isMissingSchool ? 'MISSING_SCHOOL_ID' : (isNotFound ? 'NOT_FOUND' : (isViolation ? 'ACCESS_DENIED' : 'INTERNAL_ERROR')),
         message: error.message || 'Failed to retrieve class domain assessments.',
       });
     }
@@ -476,10 +511,23 @@ resultsRouter.get(
   async (req: AuthenticatedRequest, res) => {
     try {
       const studentId = req.params.studentId;
-      let targetSchoolId = (req.query.school_id as string) || (req.query.schoolId as string);
+      let targetSchoolId = ((req.query.school_id as string) || (req.query.schoolId as string) || '').trim();
 
       if (!req.user?.isSuperAdmin && !req.user?.isStateOfficer) {
         targetSchoolId = req.user?.schoolId || '';
+      } else if (!targetSchoolId) {
+        const stuCheck = UUID_REGEX.test(studentId)
+          ? await query<{ school_id: string }>('SELECT school_id FROM students WHERE id = $1 LIMIT 1;', [studentId])
+          : await query<{ school_id: string }>('SELECT school_id FROM students WHERE admission_number = $1 LIMIT 1;', [studentId]);
+        if (!stuCheck.rows[0]) {
+          res.status(404).json({
+            success: false,
+            error: 'STUDENT_NOT_FOUND',
+            message: 'Student record not found.',
+          });
+          return;
+        }
+        targetSchoolId = stuCheck.rows[0].school_id;
       }
 
       // If user is a student, only allow own records
@@ -595,6 +643,11 @@ resultsRouter.post(
       let schoolId = req.body.schoolId || req.body.school_id;
       if (!req.user?.isSuperAdmin && !req.user?.isStateOfficer) {
         schoolId = req.user?.schoolId || '';
+      } else if (!schoolId) {
+        const stuCheck = UUID_REGEX.test(studentId)
+          ? await query<{ school_id: string }>('SELECT school_id FROM students WHERE id = $1 LIMIT 1;', [studentId])
+          : await query<{ school_id: string }>('SELECT school_id FROM students WHERE admission_number = $1 LIMIT 1;', [studentId]);
+        schoolId = stuCheck.rows[0]?.school_id || '';
       }
 
       if (!schoolId) {
@@ -703,6 +756,11 @@ resultsRouter.put(
       let schoolId = req.body.schoolId || req.body.school_id;
       if (!req.user?.isSuperAdmin && !req.user?.isStateOfficer) {
         schoolId = req.user?.schoolId || '';
+      } else if (!schoolId) {
+        const stuCheck = UUID_REGEX.test(studentId)
+          ? await query<{ school_id: string }>('SELECT school_id FROM students WHERE id = $1 LIMIT 1;', [studentId])
+          : await query<{ school_id: string }>('SELECT school_id FROM students WHERE admission_number = $1 LIMIT 1;', [studentId]);
+        schoolId = stuCheck.rows[0]?.school_id || '';
       }
 
       if (!schoolId) {
